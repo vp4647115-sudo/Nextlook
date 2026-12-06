@@ -14,8 +14,27 @@ const typeByExtension = {
   txt: 'text/plain; charset=utf-8', svg: 'image/svg+xml', xml: 'application/xml'
 };
 
-function json(data, status) {
-  return Response.json(data, {status, headers: {'Cache-Control': 'no-store'}});
+const securityHeaders = {
+  'Content-Security-Policy': [
+    "default-src 'none'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self'",
+    "connect-src 'self'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'self' https://chatgpt.com"
+  ].join('; '),
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()'
+};
+
+function json(data, status, headers = {}) {
+  return Response.json(data, {
+    status,
+    headers: {...securityHeaders, 'Cache-Control': 'no-store', ...headers}
+  });
 }
 
 async function readLimitedJson(request) {
@@ -32,11 +51,11 @@ async function readLimitedJson(request) {
     buffer.set(value, size);
     size += value.length;
   }
-  return JSON.parse(new TextDecoder().decode(buffer.subarray(0, size)));
+  return JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(buffer.subarray(0, size)));
 }
 
 async function submitBrief(request, env, origin) {
-  if (request.method !== 'POST') return json({error: 'Use POST to submit a brief.'}, 405);
+  if (request.method !== 'POST') return json({error: 'Use POST to submit a brief.'}, 405, {Allow: 'POST'});
   if (request.headers.get('Origin') !== origin) return json({error: 'Open the form on the Nextlook website.'}, 403);
   if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get('Content-Type') || '') || !request.body) {
     return json({error: 'Open the contact page with JavaScript enabled, or email Nextlook.'}, 415);
@@ -49,8 +68,9 @@ async function submitBrief(request, env, origin) {
     const tooLarge = error instanceof RangeError;
     return json({error: tooLarge ? 'The brief is too large.' : 'The brief could not be read.'}, tooLarge ? 413 : 400);
   }
-  if (!data || typeof data !== 'object' || data.website_check || data.consent !== 'yes'
-    || !/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(data.submissionId || '')) {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || data.website_check
+    || data.consent !== 'yes' || typeof data.submissionId !== 'string'
+    || !/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(data.submissionId)) {
     return json({error: 'Check your entries and accept the privacy notice.'}, 400);
   }
 
@@ -79,11 +99,20 @@ async function submitBrief(request, env, origin) {
       email, now - 3600000, MAX_SUBMISSIONS_PER_HOUR).run();
     if (result.meta.changes) return json({reference}, 201);
 
-    const existing = await env.DB.prepare(
-      'SELECT reference FROM project_briefs WHERE reference = ? AND email = ?'
-    ).bind(reference, email).first();
-    if (existing) return json({reference}, 200);
-    return json({error: 'Too many submissions. Please try again later or email Nextlook.'}, 429);
+    const existing = await env.DB.prepare(`
+      SELECT name, business_name, email, phone, service, budget, timeline, requirements
+      FROM project_briefs WHERE reference = ?
+    `).bind(reference).first();
+    if (existing) {
+      const sameBrief = existing.name === name && existing.business_name === business
+        && existing.email === email && existing.phone === phone && existing.service === service
+        && existing.budget === budget && existing.timeline === timeline
+        && existing.requirements === requirements;
+      return sameBrief ? json({reference}, 200)
+        : json({error: 'This reference was already used. Reload the form and try again.'}, 409);
+    }
+    return json({error: 'Too many submissions. Please try again later or email Nextlook.'},
+      429, {'Retry-After': '3600'});
   } catch (error) {
     console.error('Nextlook inquiry storage failed', error?.name);
     return json({error: 'We could not save your brief. Please try again or email Nextlook.'}, 503);
@@ -94,7 +123,9 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === '/api/project-brief') return submitBrief(request, env, url.origin);
-    if (!['GET', 'HEAD'].includes(request.method)) return new Response('Method not allowed', {status: 405});
+    if (!['GET', 'HEAD'].includes(request.method)) {
+      return json({error: 'Method not allowed.'}, 405, {Allow: 'GET, HEAD'});
+    }
     const legacy = '/services/creative-production';
     if (url.pathname === legacy || url.pathname.startsWith(legacy + '/')) {
       let suffix = url.pathname.slice(legacy.length);
@@ -114,8 +145,7 @@ export default {
     const body = request.method === 'HEAD' ? null : extension === 'webp' ? Uint8Array.from(atob(asset), (char) => char.charCodeAt(0)) : asset;
     return new Response(body, {
       status: key === '/404.html' ? 404 : 200,
-      headers: {'Content-Type': typeByExtension[extension], 'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'strict-origin-when-cross-origin',
+      headers: {...securityHeaders, 'Content-Type': typeByExtension[extension],
         'Cache-Control': ['webp', 'svg'].includes(extension) ? 'private, max-age=86400' : 'private, no-cache'}
     });
   }
