@@ -1,5 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "env -u npm_config_cache_dir -u NPM_CONFIG_CACHE_DIR npm install --no-audit --no-fund",
+  "buildCommand": "true",
   "outputDirectory": "dist",
   "redirects": [
     {
